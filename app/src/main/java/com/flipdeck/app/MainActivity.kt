@@ -20,7 +20,9 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -28,6 +30,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -82,18 +85,22 @@ class Row(
     val onRight: (() -> Unit)? = null
 )
 
+class Song(val id: Long, val title: String, val artist: String, val uri: Uri)
+
 class Tile(val emoji: String, val label: String, val color: Int, val action: () -> Unit)
 
 class ActionOpt(val id: String, val label: String)
 
 enum class Screen { HOME, LIST, TEXT, PHOTO, INPUT, WEB }
-enum class ListMode { APPS, SETTINGS, QUICK, BROWSER }
-enum class TextMode { KEYTEST, INFO }
-enum class InputMode { CHAT, KEY, URL, WEB }
+enum class ListMode { APPS, SETTINGS, QUICK, BROWSER, MUSIC_HOME, MUSIC_SONGS, MUSIC_LISTS, MUSIC_PLIST, MUSIC_PICK }
+enum class TextMode { KEYTEST, INFO, PLAYER }
+enum class InputMode { CHAT, KEY, URL, WEB, NAME }
 
 // Types text with the number keys, like old phones: press 2 once = a, twice = b, three times = c.
+// Left/Right move the caret so you can fix a mistake in the middle.
 class MultiTap {
     val sb = StringBuilder()
+    var pos = 0
     var caseMode = 0 // 0 = Abc (capital at start of a sentence), 1 = abc, 2 = ABC
     private var lastKey = -1
     private var lastTime = 0L
@@ -116,21 +123,23 @@ class MultiTap {
     fun key(k: Int): Boolean {
         val chars = map[k] ?: return false
         val now = System.currentTimeMillis()
-        val cycling = k == lastKey && now - lastTime < 900 && sb.isNotEmpty()
+        val cycling = k == lastKey && now - lastTime < 900 && pos > 0
         if (cycling) {
             idx = (idx + 1) % chars.length
-            sb.setLength(sb.length - 1)
+            sb.deleteCharAt(pos - 1)
+            pos--
         } else {
             idx = 0
         }
-        sb.append(cased(chars[idx]))
+        sb.insert(pos, cased(chars[idx]))
+        pos++
         lastKey = k
         lastTime = now
         return true
     }
 
     private fun atStart(): Boolean {
-        val n = sb.length
+        val n = pos
         if (n == 0) return true
         if (n >= 2 && sb[n - 1] == ' ' && (sb[n - 2] == '.' || sb[n - 2] == '?' || sb[n - 2] == '!')) return true
         return false
@@ -157,14 +166,33 @@ class MultiTap {
     }
 
     fun backspace(): Boolean {
-        if (sb.isEmpty()) return false
-        sb.setLength(sb.length - 1)
+        if (pos == 0) return false
+        sb.deleteCharAt(pos - 1)
+        pos--
         lastKey = -1
         return true
     }
 
+    fun left() {
+        if (pos > 0) pos--
+        lastKey = -1
+    }
+
+    fun right() {
+        if (pos < sb.length) pos++
+        lastKey = -1
+    }
+
+    fun setText(t: String) {
+        sb.setLength(0)
+        sb.append(t)
+        pos = sb.length
+        lastKey = -1
+    }
+
     fun clear() {
         sb.setLength(0)
+        pos = 0
         lastKey = -1
     }
 
@@ -333,6 +361,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) { }
         }
         webView?.destroy()
+        player?.release()
     }
 
     override fun onResume() {
@@ -372,6 +401,14 @@ class MainActivity : AppCompatActivity() {
         }
         if (requestCode == REQ_PHOTOS) {
             if (granted) loadPhotos() else toast("Photo permission needed")
+        }
+        if (requestCode == REQ_AUDIO) {
+            if (granted) {
+                val p = pendingMusic
+                pendingMusic = null
+                loadSongs()
+                p?.invoke()
+            } else toast("Music permission needed")
         }
     }
 
@@ -762,6 +799,7 @@ class MainActivity : AppCompatActivity() {
             ActionOpt("quick", "Quick settings"),
             ActionOpt("chat", "ChatGPT"),
             ActionOpt("browser", "Browser"),
+            ActionOpt("music", "Music"),
             ActionOpt("torch", "Flashlight"),
             ActionOpt("camera", "Camera")
         )
@@ -787,6 +825,7 @@ class MainActivity : AppCompatActivity() {
             id == "quick" -> showQuick()
             id == "chat" -> openChat()
             id == "browser" -> showBrowser()
+            id == "music" -> showMusic()
             id == "torch" -> toggleTorch()
             id == "camera" -> safeStart(Intent(MediaStore.ACTION_IMAGE_CAPTURE))
             id.startsWith("app:") -> {
@@ -991,6 +1030,13 @@ class MainActivity : AppCompatActivity() {
                 emoji = "\uD83C\uDF10",
                 key = "__browser",
                 onOpen = { showBrowser() }
+            ),
+            Row(
+                title = "Music",
+                color = Color.parseColor("#FF5722"),
+                emoji = "🎧",
+                key = "__music",
+                onOpen = { showMusic() }
             )
         )
         return top + pinnedRows + restRows
@@ -1291,14 +1337,16 @@ class MainActivity : AppCompatActivity() {
     // ---------- typing screen (ChatGPT, API key, web address) ----------
 
     private fun updateInput() {
-        val shown = if (inputMask) "\u2022".repeat(mt.text().length) else mt.text()
-        inputBox.text = shown + "\u258C"
+        val t = mt.text()
+        val shown = if (inputMask) "\u2022".repeat(t.length) else t
+        val p = mt.pos.coerceIn(0, shown.length)
+        inputBox.text = shown.substring(0, p) + "\u258C" + shown.substring(p)
         val ok = when (inputMode) {
             InputMode.CHAT -> "OK send"
-            InputMode.WEB -> "OK done   Call search"
+            InputMode.WEB -> "OK done   Call search\n\u25B2 \u25BC = previous / next box"
             else -> "OK done"
         }
-        inputHint.text = ok + "   Back delete   * " + mt.caseLabel() + "   0 space"
+        inputHint.text = ok + "   Back delete   * " + mt.caseLabel() + "   \u25C0 \u25B6 move"
     }
 
     private fun openChat() {
@@ -1330,6 +1378,11 @@ class MainActivity : AppCompatActivity() {
                 inputTitle.text = "Go to"
                 convoText.text = "Type a web address or words to search.\n\nStart with yt  to search YouTube.\n\nOK = go   Back = delete"
             }
+            InputMode.NAME -> {
+                inputTitle.text = "Playlist name"
+                convoText.text = "Type a name for the playlist, then press OK.\n\n* switches abc / ABC / Abc"
+                mt.caseMode = 0
+            }
             else -> { }
         }
         updateInput()
@@ -1343,6 +1396,11 @@ class MainActivity : AppCompatActivity() {
             InputMode.KEY -> showSettings()
             InputMode.URL -> if (webLayer != null) setScreen(Screen.WEB) else showBrowser()
             InputMode.WEB -> setScreen(Screen.WEB)
+            InputMode.NAME -> {
+                if (nameTarget != null) showSongList(curList, curTitle, ListMode.MUSIC_SONGS, null, pickIdx)
+                else showPlaylists()
+                nameTarget = null
+            }
         }
     }
 
@@ -1373,6 +1431,19 @@ class MainActivity : AppCompatActivity() {
                 insertIntoPage(mt.text(), false)
                 setScreen(Screen.WEB)
             }
+            InputMode.NAME -> {
+                if (text.isEmpty()) return
+                val pl = getPlaylists()
+                val list = pl.getOrPut(text) { mutableListOf() }
+                val target = nameTarget
+                if (target != null && !list.contains(target.id)) list.add(target.id)
+                savePlaylists(pl)
+                nameTarget = null
+                if (target != null) {
+                    toast("Added to " + text)
+                    showSongList(curList, curTitle, ListMode.MUSIC_SONGS, null, pickIdx)
+                } else showPlaylists()
+            }
         }
     }
 
@@ -1397,14 +1468,23 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                convoScroll.smoothScrollBy(0, -dp(70))
+                if (inputMode == InputMode.WEB) jumpBox(-1) else convoScroll.smoothScrollBy(0, -dp(70))
                 return true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                convoScroll.smoothScrollBy(0, dp(70))
+                if (inputMode == InputMode.WEB) jumpBox(1) else convoScroll.smoothScrollBy(0, dp(70))
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> return true
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                mt.left()
+                updateInput()
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                mt.right()
+                updateInput()
+                return true
+            }
             KeyEvent.KEYCODE_CALL -> {
                 if (inputMode == InputMode.WEB) {
                     insertIntoPage(mt.text(), true)
@@ -1597,7 +1677,7 @@ class MainActivity : AppCompatActivity() {
         ensureWeb()
         setScreen(Screen.WEB)
         webView?.loadUrl(url)
-        toastLong("OK = click (a text box opens typing)   * = scroll mode   0 = address   2/8 = page up/down")
+        toastLong("OK = click (a text box opens typing)   7 = type in the selected box   3 / 9 = previous / next box   * = scroll mode   0 = address")
     }
 
     private fun positionCursor() {
@@ -1635,13 +1715,16 @@ class MainActivity : AppCompatActivity() {
         }, 70)
         // If the tap landed in a text box, open the typing screen for it.
         ui.postDelayed({ checkEditable() }, 450)
+        ui.postDelayed({ if (screen == Screen.WEB) checkEditable() }, 1300)
     }
 
     // Looks at the page: is a text box selected? If so, open the typing screen for it.
     private fun checkEditable() {
         val wv = webView ?: return
         if (screen != Screen.WEB) return
-        val js = "(function(){var e=document.activeElement;if(!e)return '';" +
+        val js = "(function(){var e=document.activeElement;" +
+                "while(e&&e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;}" +
+                "if(!e)return '';" +
                 "var t=(e.tagName||'').toUpperCase();var ty=(e.type||'').toLowerCase();" +
                 "var ok=(t==='INPUT'&&['text','search','email','url','tel','password','number',''].indexOf(ty)>=0)" +
                 "||t==='TEXTAREA'||e.isContentEditable;if(!ok)return '';" +
@@ -1662,7 +1745,7 @@ class MainActivity : AppCompatActivity() {
         inputMask = password
         mt.clear()
         mt.caseMode = 1
-        mt.sb.append(initial)
+        mt.setText(initial)
         webInitial = initial
         inputTitle.text = if (password) "Type password" else "Type in the page"
         convoText.text = "Typing into the box you clicked.\n\nOK = put the text in the box\nCall = put it in and press search/Enter\nBack = cancel (or delete once you type)"
@@ -1671,10 +1754,37 @@ class MainActivity : AppCompatActivity() {
         convoScroll.post { convoScroll.fullScroll(View.FOCUS_UP) }
     }
 
+    // Puts the typed text in the box, then moves to the previous (-1) or next (+1) box on the page.
+    private fun jumpBox(dir: Int) {
+        insertIntoPage(mt.text(), false)
+        setScreen(Screen.WEB)
+        focusBox(dir)
+    }
+
+    private fun focusBox(dir: Int) {
+        val wv = webView ?: return
+        val js = "(function(dir){var els=Array.prototype.slice.call(document.querySelectorAll(" +
+                "'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit])" +
+                ":not([type=button]):not([type=image]),textarea,[contenteditable=true]'))" +
+                ".filter(function(x){return x.offsetParent!==null;});" +
+                "if(!els.length)return;" +
+                "var a=document.activeElement;" +
+                "while(a&&a.shadowRoot&&a.shadowRoot.activeElement){a=a.shadowRoot.activeElement;}" +
+                "var i=els.indexOf(a);" +
+                "var n=(i<0)?(dir>0?0:els.length-1):((i+dir+els.length)%els.length);" +
+                "var t=els[n];t.focus();if(t.scrollIntoView){t.scrollIntoView({block:'center'});}" +
+                "})(" + dir + ")"
+        wv.evaluateJavascript(js) {
+            ui.postDelayed({ if (screen == Screen.WEB) checkEditable() }, 350)
+        }
+    }
+
     // Writes the typed text into the selected text box on the page (and presses Enter if asked).
     private fun insertIntoPage(text: String, submit: Boolean) {
         val wv = webView ?: return
-        val js = "(function(t,submit){var e=document.activeElement;if(!e)return;" +
+        val js = "(function(t,submit){var e=document.activeElement;" +
+                "while(e&&e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;}" +
+                "if(!e)return;" +
                 "var tag=(e.tagName||'').toUpperCase();" +
                 "if(tag==='INPUT'||tag==='TEXTAREA'){" +
                 "var proto=(tag==='INPUT')?HTMLInputElement.prototype:HTMLTextAreaElement.prototype;" +
@@ -1712,6 +1822,8 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_0 -> { openEntry(InputMode.URL); return true }
             KeyEvent.KEYCODE_7 -> { checkEditable(); return true }
+            KeyEvent.KEYCODE_9 -> { focusBox(1); return true }
+            KeyEvent.KEYCODE_3 -> { focusBox(-1); return true }
             KeyEvent.KEYCODE_1 -> { showBrowser(); return true }
             KeyEvent.KEYCODE_2 -> { wv.pageUp(false); return true }
             KeyEvent.KEYCODE_8 -> { wv.pageDown(false); return true }
@@ -1720,6 +1832,365 @@ class MainActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_5 -> { wv.reload(); return true }
         }
         return false
+    }
+
+    // ---------- music ----------
+
+    private val REQ_AUDIO = 14
+    private val allSongs = mutableListOf<Song>()
+    private var player: MediaPlayer? = null
+    private var baseList: List<Song> = emptyList()
+    private var queue: List<Song> = emptyList()
+    private var qIdx = 0
+    private var shuffleOn = false
+    private var repeatMode = 0 // 0 off, 1 all, 2 one
+    private var curList: List<Song> = emptyList()
+    private var curTitle = ""
+    private var curPlaylist: String? = null
+    private var pickSong: Song? = null
+    private var pickIdx = 0
+    private var nameTarget: Song? = null
+    private var pendingMusic: (() -> Unit)? = null
+    private var pendingDelete: String? = null
+    private var playerPaused = false
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            refreshPlayer()
+            if (screen == Screen.TEXT && textMode == TextMode.PLAYER) ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun withAudio(then: () -> Unit) {
+        val perm = if (Build.VERSION.SDK_INT >= 33)
+            Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+        if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+            pendingMusic = then
+            requestPermissions(arrayOf(perm), REQ_AUDIO)
+            return
+        }
+        loadSongs()
+        then()
+    }
+
+    private fun loadSongs() {
+        allSongs.clear()
+        try {
+            val base = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val proj = arrayOf(
+                MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST
+            )
+            contentResolver.query(
+                base, proj, MediaStore.Audio.Media.DURATION + " > 15000", null,
+                MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC"
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val tCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val aCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                while (c.moveToNext() && allSongs.size < 3000) {
+                    val id = c.getLong(idCol)
+                    var artist = c.getString(aCol) ?: ""
+                    if (artist.startsWith("<")) artist = ""
+                    allSongs.add(Song(id, c.getString(tCol) ?: "Unknown", artist, ContentUris.withAppendedId(base, id)))
+                }
+            }
+        } catch (e: Exception) {
+            toast("Can't read music")
+        }
+    }
+
+    private fun showMusic() = withAudio { openMusicHome() }
+
+    private fun openMusicHome() {
+        listMode = ListMode.MUSIC_HOME
+        val r = mutableListOf<Row>()
+        val cur = queue.getOrNull(qIdx)
+        if (cur != null) {
+            r.add(Row("Now playing: " + cur.title, Color.parseColor("#4CAF50"), emoji = "🎧",
+                onOpen = { showPlayer() }))
+        }
+        r.add(Row("Shuffle all songs", Color.parseColor("#E91E63"), emoji = "🔀", onOpen = {
+            if (allSongs.isEmpty()) {
+                toast("No songs found")
+            } else {
+                shuffleOn = true
+                playContext(allSongs, (0 until allSongs.size).random())
+                showPlayer()
+            }
+        }))
+        r.add(Row("All songs (" + allSongs.size + ")", Color.parseColor("#3F51B5"), emoji = "🎵",
+            onOpen = { showSongList(allSongs, "All songs", ListMode.MUSIC_SONGS, null, 0) }))
+        r.add(Row("Playlists (" + getPlaylists().size + ")", Color.parseColor("#FF9800"), emoji = "📃",
+            onOpen = { showPlaylists() }))
+        rows = r
+        selected = 0
+        listTitle.text = "Music"
+        listHint.text = if (allSongs.isEmpty()) "No songs yet. Copy MP3 files onto the phone, then reopen." else "OK open   Back home"
+        showListScreen()
+    }
+
+    private fun showSongList(list: List<Song>, title: String, mode: ListMode, plist: String?, keepSel: Int) {
+        curList = list
+        curTitle = title
+        curPlaylist = plist
+        listMode = mode
+        val playingId = queue.getOrNull(qIdx)?.id
+        rows = if (list.isEmpty()) {
+            listOf(Row("(nothing here yet)", Color.parseColor("#4B4B5A"), emoji = "📭"))
+        } else {
+            list.mapIndexed { i, s ->
+                Row(
+                    title = s.title + (if (s.artist.isNotEmpty()) " - " + s.artist else ""),
+                    color = colorFor(s.id.toString()),
+                    emoji = "🎵",
+                    starred = s.id == playingId,
+                    key = s.id.toString(),
+                    onOpen = {
+                        playContext(list, i)
+                        showPlayer()
+                    }
+                )
+            }
+        }
+        selected = keepSel.coerceIn(0, maxOf(0, rows.size - 1))
+        listTitle.text = title
+        listHint.text = if (mode == ListMode.MUSIC_SONGS) "OK play   * add to playlist   Back" else "OK play   * remove   Back"
+        showListScreen()
+    }
+
+    private fun getPlaylists(): LinkedHashMap<String, MutableList<Long>> {
+        val m = LinkedHashMap<String, MutableList<Long>>()
+        try {
+            val o = JSONObject(prefs.getString("playlists", "{}") ?: "{}")
+            val keys = o.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val a = o.getJSONArray(k)
+                val l = mutableListOf<Long>()
+                for (i in 0 until a.length()) l.add(a.getLong(i))
+                m[k] = l
+            }
+        } catch (e: Exception) { }
+        return m
+    }
+
+    private fun savePlaylists(m: Map<String, List<Long>>) {
+        val o = JSONObject()
+        for ((k, v) in m) o.put(k, JSONArray(v))
+        prefs.edit().putString("playlists", o.toString()).apply()
+    }
+
+    private fun showPlaylists() {
+        listMode = ListMode.MUSIC_LISTS
+        pendingDelete = null
+        val r = mutableListOf<Row>()
+        r.add(Row("New playlist", Color.parseColor("#4CAF50"), emoji = "➕", key = "__new", onOpen = {
+            nameTarget = null
+            openEntry(InputMode.NAME)
+        }))
+        for ((name, ids) in getPlaylists()) {
+            r.add(Row(name + " (" + ids.size + ")", colorFor(name), emoji = "📃", key = name,
+                onOpen = { openPlaylist(name, 0) }))
+        }
+        rows = r
+        selected = 0
+        listTitle.text = "Playlists"
+        listHint.text = "OK open   * delete (press twice)   Back"
+        showListScreen()
+    }
+
+    private fun openPlaylist(name: String, keepSel: Int) {
+        val byId = allSongs.associateBy { it.id }
+        val list = (getPlaylists()[name] ?: mutableListOf<Long>()).mapNotNull { byId[it] }
+        showSongList(list, name, ListMode.MUSIC_PLIST, name, keepSel)
+    }
+
+    private fun showPickList() {
+        val song = pickSong ?: return
+        listMode = ListMode.MUSIC_PICK
+        val r = mutableListOf<Row>()
+        r.add(Row("New playlist", Color.parseColor("#4CAF50"), emoji = "➕", onOpen = {
+            nameTarget = song
+            openEntry(InputMode.NAME)
+        }))
+        for ((name, ids) in getPlaylists()) {
+            r.add(Row(name + " (" + ids.size + ")", colorFor(name), emoji = "📃", onOpen = {
+                val pl = getPlaylists()
+                val l = pl.getOrPut(name) { mutableListOf() }
+                if (!l.contains(song.id)) l.add(song.id)
+                savePlaylists(pl)
+                toast("Added to " + name)
+                showSongList(curList, curTitle, ListMode.MUSIC_SONGS, null, pickIdx)
+            }))
+        }
+        rows = r
+        selected = 0
+        listTitle.text = "Add to playlist"
+        listHint.text = "OK choose   Back cancel"
+        showListScreen()
+    }
+
+    private fun musicStar() {
+        when (listMode) {
+            ListMode.MUSIC_SONGS -> {
+                val song = curList.getOrNull(selected) ?: return
+                pickSong = song
+                pickIdx = selected
+                showPickList()
+            }
+            ListMode.MUSIC_PLIST -> {
+                val song = curList.getOrNull(selected) ?: return
+                val name = curPlaylist ?: return
+                val pl = getPlaylists()
+                pl[name]?.remove(song.id)
+                savePlaylists(pl)
+                openPlaylist(name, selected)
+            }
+            ListMode.MUSIC_LISTS -> {
+                val key = rows.getOrNull(selected)?.key ?: return
+                if (key == "__new") return
+                if (pendingDelete == key) {
+                    val pl = getPlaylists()
+                    pl.remove(key)
+                    savePlaylists(pl)
+                    showPlaylists()
+                } else {
+                    pendingDelete = key
+                    toast("Press * again to delete this playlist")
+                }
+            }
+            else -> { }
+        }
+    }
+
+    private fun playContext(list: List<Song>, idx: Int) {
+        if (list.isEmpty()) return
+        val chosen = list[idx.coerceIn(0, list.size - 1)]
+        baseList = list
+        if (shuffleOn) {
+            queue = listOf(chosen) + list.filter { it.id != chosen.id }.shuffled()
+            qIdx = 0
+        } else {
+            queue = list
+            qIdx = list.indexOfFirst { it.id == chosen.id }.coerceAtLeast(0)
+        }
+        startCurrent()
+    }
+
+    private fun startCurrent() {
+        val s = queue.getOrNull(qIdx) ?: return
+        try {
+            player?.release()
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+            mp.setDataSource(this, s.uri)
+            mp.setOnCompletionListener { onSongDone() }
+            mp.setOnErrorListener { _, _, _ ->
+                toast("Can't play that song")
+                true
+            }
+            mp.prepare()
+            mp.start()
+            player = mp
+            playerPaused = false
+        } catch (e: Exception) {
+            toast("Can't play " + s.title)
+        }
+        refreshPlayer()
+    }
+
+    private fun onSongDone() {
+        if (repeatMode == 2) startCurrent() else nextSong(true)
+    }
+
+    private fun nextSong(auto: Boolean) {
+        if (queue.isEmpty()) return
+        if (qIdx + 1 < queue.size) {
+            qIdx++
+            startCurrent()
+        } else if (repeatMode == 1 || !auto) {
+            if (shuffleOn) queue = queue.shuffled()
+            qIdx = 0
+            startCurrent()
+        } else {
+            playerPaused = true
+            refreshPlayer()
+        }
+    }
+
+    private fun prevSong() {
+        if (queue.isEmpty()) return
+        val pos = try { player?.currentPosition ?: 0 } catch (e: Exception) { 0 }
+        if (pos > 3000) {
+            player?.seekTo(0)
+        } else {
+            qIdx = (qIdx - 1 + queue.size) % queue.size
+            startCurrent()
+        }
+    }
+
+    private fun togglePause() {
+        val p = player ?: return
+        try {
+            if (p.isPlaying) {
+                p.pause()
+                playerPaused = true
+            } else {
+                p.start()
+                playerPaused = false
+            }
+        } catch (e: Exception) { }
+    }
+
+    private fun toggleShuffle() {
+        shuffleOn = !shuffleOn
+        val cur = queue.getOrNull(qIdx) ?: return
+        if (shuffleOn) {
+            queue = listOf(cur) + queue.filter { it.id != cur.id }.shuffled()
+            qIdx = 0
+        } else {
+            queue = baseList
+            qIdx = baseList.indexOfFirst { it.id == cur.id }.coerceAtLeast(0)
+        }
+    }
+
+    private fun fmt(ms: Int): String {
+        val sec = maxOf(0, ms) / 1000
+        return (sec / 60).toString() + ":" + (sec % 60).toString().padStart(2, '0')
+    }
+
+    private fun showPlayer() {
+        if (queue.isEmpty()) {
+            toast("Nothing is playing yet")
+            return
+        }
+        textMode = TextMode.PLAYER
+        setScreen(Screen.TEXT)
+        ui.removeCallbacks(ticker)
+        ui.post(ticker)
+    }
+
+    private fun refreshPlayer() {
+        if (!(screen == Screen.TEXT && textMode == TextMode.PLAYER)) return
+        val s = queue.getOrNull(qIdx) ?: return
+        val pos = try { player?.currentPosition ?: 0 } catch (e: Exception) { 0 }
+        val dur = try { player?.duration ?: 0 } catch (e: Exception) { 0 }
+        val playing = try { player?.isPlaying == true } catch (e: Exception) { false }
+        val repeatName = when (repeatMode) {
+            1 -> "all"
+            2 -> "one"
+            else -> "off"
+        }
+        infoText.text = "NOW PLAYING\n\n" + s.title + "\n" + s.artist + "\n\n" +
+                (if (playing) "▶ " else "❚❚ ") + fmt(pos) + " / " + fmt(dur) + "\n\n" +
+                "Shuffle: " + (if (shuffleOn) "ON" else "off") + "   Repeat: " + repeatName + "\n\n" +
+                "OK pause\n◀ ▶ prev / next\n▲ ▼ volume\n* shuffle   # repeat\nBack = music menu"
     }
 
     // ---------- phone check ----------
@@ -1857,11 +2328,21 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {
-                if (listMode == ListMode.SETTINGS) showApps() else showHome()
+                when (listMode) {
+                    ListMode.SETTINGS -> showApps()
+                    ListMode.MUSIC_SONGS, ListMode.MUSIC_LISTS -> openMusicHome()
+                    ListMode.MUSIC_PLIST -> showPlaylists()
+                    ListMode.MUSIC_PICK -> showSongList(curList, curTitle, ListMode.MUSIC_SONGS, null, pickIdx)
+                    else -> showHome()
+                }
                 return true
             }
             KeyEvent.KEYCODE_STAR -> {
-                if (listMode == ListMode.APPS) togglePin()
+                when (listMode) {
+                    ListMode.APPS -> togglePin()
+                    ListMode.MUSIC_SONGS, ListMode.MUSIC_PLIST, ListMode.MUSIC_LISTS -> musicStar()
+                    else -> { }
+                }
                 return true
             }
             KeyEvent.KEYCODE_POUND -> {
@@ -1878,6 +2359,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun textKey(k: Int): Boolean {
+        if (textMode == TextMode.PLAYER) {
+            when (k) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> togglePause()
+                KeyEvent.KEYCODE_DPAD_RIGHT -> nextSong(false)
+                KeyEvent.KEYCODE_DPAD_LEFT -> prevSong()
+                KeyEvent.KEYCODE_DPAD_UP -> changeVolume(AudioManager.STREAM_MUSIC, 1)
+                KeyEvent.KEYCODE_DPAD_DOWN -> changeVolume(AudioManager.STREAM_MUSIC, -1)
+                KeyEvent.KEYCODE_STAR -> toggleShuffle()
+                KeyEvent.KEYCODE_POUND -> repeatMode = (repeatMode + 1) % 3
+                KeyEvent.KEYCODE_BACK -> {
+                    openMusicHome()
+                    return true
+                }
+                else -> return false
+            }
+            refreshPlayer()
+            return true
+        }
         if (textMode == TextMode.KEYTEST) {
             if (k == KeyEvent.KEYCODE_BACK) backCount++ else backCount = 0
             infoText.text = "KEY TESTER\n\nLast key:\n" + KeyEvent.keyCodeToString(k) +

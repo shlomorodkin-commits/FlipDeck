@@ -1743,8 +1743,8 @@ class MainActivity : AppCompatActivity() {
     private fun fullscreenKey() {
         val wv = webView ?: return
         val js = "(function(){var q=['button.ytp-fullscreen-button','.fullscreen-icon'," +
-                "'button[aria-label*="ull screen"]','button[aria-label*="ullscreen"]'," +
-                "'[aria-label*="ull screen"]'];" +
+                "'button[aria-label*=\"ull screen\"]','button[aria-label*=\"ullscreen\"]'," +
+                "'[aria-label*=\"ull screen\"]'];" +
                 "for(var i=0;i<q.length;i++){var e=document.querySelector(q[i]);" +
                 "if(e){var r=e.getBoundingClientRect();if(r.width>0){" +
                 "var d=window.devicePixelRatio||1;" +

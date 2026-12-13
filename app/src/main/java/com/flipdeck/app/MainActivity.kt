@@ -27,6 +27,9 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.telecom.TelecomManager
+import android.service.notification.NotificationListenerService
+import android.app.Notification
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -85,6 +88,14 @@ class Row(
     val onRight: (() -> Unit)? = null
 )
 
+class NotifService : NotificationListenerService() {
+    companion object {
+        var instance: NotifService? = null
+    }
+    override fun onListenerConnected() { instance = this }
+    override fun onListenerDisconnected() { if (instance === this) instance = null }
+}
+
 class Song(val id: Long, val title: String, val artist: String, val uri: Uri)
 
 class Tile(val emoji: String, val label: String, val color: Int, val action: () -> Unit)
@@ -92,7 +103,7 @@ class Tile(val emoji: String, val label: String, val color: Int, val action: () 
 class ActionOpt(val id: String, val label: String)
 
 enum class Screen { HOME, LIST, TEXT, PHOTO, INPUT, WEB }
-enum class ListMode { APPS, SETTINGS, QUICK, BROWSER, MUSIC_HOME, MUSIC_SONGS, MUSIC_LISTS, MUSIC_PLIST, MUSIC_PICK }
+enum class ListMode { NOTIFS, APPS, SETTINGS, QUICK, BROWSER, MUSIC_HOME, MUSIC_SONGS, MUSIC_LISTS, MUSIC_PLIST, MUSIC_PICK }
 enum class TextMode { KEYTEST, INFO, PLAYER }
 enum class InputMode { CHAT, KEY, URL, WEB, NAME }
 
@@ -347,8 +358,11 @@ class MainActivity : AppCompatActivity() {
         try { unregisterReceiver(batteryReceiver) } catch (e: Exception) { }
     }
 
+    private var resumedNow = false
+
     override fun onPause() {
         super.onPause()
+        resumedNow = false
         webView?.onPause()
     }
 
@@ -366,6 +380,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumedNow = true
+        if (inCall() && screen == Screen.HOME) toast("On a call. Press Call to go back to it.")
         webView?.onResume()
         dial.setLength(0)
         updateDialText()
@@ -385,7 +401,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         // Pressing the Home key while we're running brings us back to the home page.
-        if (intent.hasCategory(Intent.CATEGORY_HOME)) showHome()
+        if (intent.hasCategory(Intent.CATEGORY_HOME)) {
+            // Power key while already looking at the home page opens the notification panel.
+            if (resumedNow && screen == Screen.HOME) showNotifications() else showHome()
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -408,7 +427,15 @@ class MainActivity : AppCompatActivity() {
                 pendingMusic = null
                 loadSongs()
                 p?.invoke()
-            } else toast("Music permission needed")
+            } else {
+                toast("Turn on Music and audio permission, then come back")
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                } catch (e: Exception) { }
+            }
         }
     }
 
@@ -604,6 +631,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- switching screens ----------
 
     private fun setScreen(s: Screen) {
+        exitFullscreen()
         screen = s
         homeLayer.visibility = if (s == Screen.HOME) View.VISIBLE else View.GONE
         listLayer.visibility = if (s == Screen.LIST) View.VISIBLE else View.GONE
@@ -800,6 +828,7 @@ class MainActivity : AppCompatActivity() {
             ActionOpt("chat", "ChatGPT"),
             ActionOpt("browser", "Browser"),
             ActionOpt("music", "Music"),
+            ActionOpt("notifs", "Notifications"),
             ActionOpt("torch", "Flashlight"),
             ActionOpt("camera", "Camera")
         )
@@ -826,6 +855,7 @@ class MainActivity : AppCompatActivity() {
             id == "chat" -> openChat()
             id == "browser" -> showBrowser()
             id == "music" -> showMusic()
+            id == "notifs" -> showNotifications()
             id == "torch" -> toggleTorch()
             id == "camera" -> safeStart(Intent(MediaStore.ACTION_IMAGE_CAPTURE))
             id.startsWith("app:") -> {
@@ -1037,6 +1067,13 @@ class MainActivity : AppCompatActivity() {
                 emoji = "🎧",
                 key = "__music",
                 onOpen = { showMusic() }
+            ),
+            Row(
+                title = "Notifications",
+                color = Color.parseColor("#F44336"),
+                emoji = "\uD83D\uDD14",
+                key = "__notifs",
+                onOpen = { showNotifications() }
             )
         )
         return top + pinnedRows + restRows
@@ -1639,6 +1676,98 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var customView: View? = null
+    private var customCb: WebChromeClient.CustomViewCallback? = null
+
+    inner class FsClient : WebChromeClient() {
+        override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+            if (customView != null) {
+                callback.onCustomViewHidden()
+                return
+            }
+            customView = view
+            customCb = callback
+            view.setBackgroundColor(Color.BLACK)
+            rootLayout.addView(view, match())
+            hideBars(true)
+        }
+
+        override fun onHideCustomView() {
+            exitFullscreen()
+        }
+    }
+
+    private fun exitFullscreen() {
+        val v = customView ?: return
+        try { rootLayout.removeView(v) } catch (e: Exception) { }
+        customView = null
+        try { customCb?.onCustomViewHidden() } catch (e: Exception) { }
+        customCb = null
+        hideBars(false)
+    }
+
+    private fun hideBars(hide: Boolean) {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val c = window.insetsController ?: return
+                val types = android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars()
+                if (hide) {
+                    c.hide(types)
+                    c.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else c.show(types)
+            }
+        } catch (e: Exception) { }
+    }
+
+    private fun videoJs(js: String) {
+        webView?.evaluateJavascript(
+            "(function(){var v=document.querySelector('video');if(!v)return;$js})()", null
+        )
+    }
+
+    private fun fsKey(k: Int): Boolean {
+        when (k) {
+            KeyEvent.KEYCODE_BACK -> exitFullscreen()
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> videoJs("if(v.paused){v.play()}else{v.pause()}")
+            KeyEvent.KEYCODE_DPAD_RIGHT -> videoJs("v.currentTime+=10")
+            KeyEvent.KEYCODE_DPAD_LEFT -> videoJs("v.currentTime-=10")
+            KeyEvent.KEYCODE_DPAD_UP -> changeVolume(AudioManager.STREAM_MUSIC, 1)
+            KeyEvent.KEYCODE_DPAD_DOWN -> changeVolume(AudioManager.STREAM_MUSIC, -1)
+            else -> { }
+        }
+        return true
+    }
+
+    // Finds the page's full screen button and taps it with a real touch (pages only allow
+    // full screen after a real tap).
+    private fun fullscreenKey() {
+        val wv = webView ?: return
+        val js = "(function(){var q=['button.ytp-fullscreen-button','.fullscreen-icon'," +
+                "'button[aria-label*="ull screen"]','button[aria-label*="ullscreen"]'," +
+                "'[aria-label*="ull screen"]'];" +
+                "for(var i=0;i<q.length;i++){var e=document.querySelector(q[i]);" +
+                "if(e){var r=e.getBoundingClientRect();if(r.width>0){" +
+                "var d=window.devicePixelRatio||1;" +
+                "return JSON.stringify({x:(r.left+r.width/2)*d,y:(r.top+r.height/2)*d});}}}return '';})()"
+        wv.evaluateJavascript(js) { raw ->
+            try {
+                val inner = JSONTokener(raw ?: "").nextValue()
+                val str = if (inner is String) inner else ""
+                if (str.isEmpty()) {
+                    toast("No full screen button here. Tap the video first, then try #")
+                } else {
+                    val o = JSONObject(str)
+                    cx = o.getDouble("x").toFloat()
+                    cy = o.getDouble("y").toFloat()
+                    positionCursor()
+                    webTap()
+                }
+            } catch (e: Exception) {
+                toast("Couldn't find the full screen button")
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWeb() {
         if (webLayer != null) return
@@ -1649,7 +1778,7 @@ class MainActivity : AppCompatActivity() {
         wv.settings.mediaPlaybackRequiresUserGesture = false
         wv.settings.userAgentString = wv.settings.userAgentString.replace("; wv", "")
         wv.webViewClient = WebViewClient()
-        wv.webChromeClient = WebChromeClient()
+        wv.webChromeClient = FsClient()
         // Keys go to FlipDeck, which moves the cursor. The page itself gets taps from the cursor.
         wv.isFocusable = false
         wv.isFocusableInTouchMode = false
@@ -1689,6 +1818,10 @@ class MainActivity : AppCompatActivity() {
     private fun moveCursor(dx: Float, dy: Float) {
         val wv = webView ?: return
         if (scrollMode) {
+            if (feedSite() && dy != 0f) {
+                swipeWeb(dy > 0)
+                return
+            }
             wv.scrollBy((dx * 3).toInt(), (dy * 3).toInt())
             return
         }
@@ -1820,18 +1953,118 @@ class MainActivity : AppCompatActivity() {
                 toast(if (scrollMode) "Scroll mode: arrows scroll the page" else "Cursor mode: arrows move the cursor")
                 return true
             }
+            KeyEvent.KEYCODE_POUND -> { fullscreenKey(); return true }
             KeyEvent.KEYCODE_0 -> { openEntry(InputMode.URL); return true }
             KeyEvent.KEYCODE_7 -> { checkEditable(); return true }
             KeyEvent.KEYCODE_9 -> { focusBox(1); return true }
             KeyEvent.KEYCODE_3 -> { focusBox(-1); return true }
             KeyEvent.KEYCODE_1 -> { showBrowser(); return true }
-            KeyEvent.KEYCODE_2 -> { wv.pageUp(false); return true }
-            KeyEvent.KEYCODE_8 -> { wv.pageDown(false); return true }
+            KeyEvent.KEYCODE_2 -> { if (feedSite()) swipeWeb(false) else wv.pageUp(false); return true }
+            KeyEvent.KEYCODE_8 -> { if (feedSite()) swipeWeb(true) else wv.pageDown(false); return true }
             KeyEvent.KEYCODE_4 -> { if (wv.canGoBack()) wv.goBack(); return true }
             KeyEvent.KEYCODE_6 -> { if (wv.canGoForward()) wv.goForward(); return true }
             KeyEvent.KEYCODE_5 -> { wv.reload(); return true }
         }
         return false
+    }
+
+    // ---------- swipes, calls, notifications ----------
+
+    private var lastSwipe = 0L
+
+    private fun feedSite(): Boolean {
+        val u = webView?.url ?: return false
+        return u.contains("/shorts") || u.contains("instagram.com") || u.contains("tiktok.com")
+    }
+
+    // Fakes a finger swipe on the page. up = true goes to the NEXT video / scrolls down.
+    private fun swipeWeb(up: Boolean) {
+        val wv = webView ?: return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSwipe < 450) return
+        lastSwipe = now
+        val x = wv.width / 2f
+        val y0 = wv.height * (if (up) 0.78f else 0.22f)
+        val y1 = wv.height * (if (up) 0.22f else 0.78f)
+        val steps = 8
+        val dur = 260L
+        fun send(action: Int, y: Float) {
+            val ev = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, x, y, 0)
+            ev.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            wv.dispatchTouchEvent(ev)
+            ev.recycle()
+        }
+        send(MotionEvent.ACTION_DOWN, y0)
+        for (i in 1..steps) {
+            ui.postDelayed({ send(MotionEvent.ACTION_MOVE, y0 + (y1 - y0) * i / steps) }, dur * i / steps)
+        }
+        ui.postDelayed({ send(MotionEvent.ACTION_UP, y1) }, dur + 30)
+    }
+
+    private fun inCall(): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION
+    }
+
+    private fun returnToCall() {
+        try {
+            getSystemService(Context.TELECOM_SERVICE).let { (it as TelecomManager).showInCallScreen(false) }
+        } catch (e: Exception) {
+            openDialer()
+        }
+    }
+
+    private fun hasNotifAccess(): Boolean {
+        val s = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+        return s.contains(packageName)
+    }
+
+    private fun showNotifications(keepSel: Int = 0) {
+        listMode = ListMode.NOTIFS
+        val r = mutableListOf<Row>()
+        val svc = NotifService.instance
+        if (!hasNotifAccess()) {
+            r.add(Row("Turn on notification access", Color.parseColor("#FF9800"), emoji = "🔔", key = "__access", onOpen = {
+                try {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {
+                    toast("Can't open that settings page")
+                }
+            }))
+            listHint.text = "OK open settings, switch FlipDeck on"
+        } else if (svc == null) {
+            r.add(Row("Starting up... press OK", Color.parseColor("#FF9800"), emoji = "⏳", key = "__wait", onOpen = { showNotifications() }))
+            listHint.text = "OK refresh   Back home"
+        } else {
+            val all = try { svc.activeNotifications.toList() } catch (e: Exception) { emptyList() }
+            val shown = all.filter {
+                it.packageName != packageName && !it.isOngoing &&
+                        (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+            }.sortedByDescending { it.postTime }
+            for (n in shown) {
+                val label = try {
+                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(n.packageName, 0)).toString()
+                } catch (e: Exception) { n.packageName }
+                val ex = n.notification.extras
+                val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+                val text = (ex.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString() ?: ""
+                val line = label + ": " + title + (if (text.isNotEmpty()) " - " + text else "")
+                r.add(Row(line, colorFor(n.packageName), emoji = "🔔", key = n.key, onOpen = {
+                    try {
+                        val pi = n.notification.contentIntent
+                        if (pi != null) pi.send() else toast("Nothing to open")
+                    } catch (e: Exception) {
+                        toast("Can't open that")
+                    }
+                }))
+            }
+            if (r.isEmpty()) r.add(Row("No notifications", Color.parseColor("#4B4B5A"), emoji = "✅", key = "__none"))
+            listHint.text = "OK open   * dismiss   # clear all   Back"
+        }
+        rows = r
+        selected = keepSel.coerceIn(0, maxOf(0, r.size - 1))
+        listTitle.text = "Notifications"
+        showListScreen()
     }
 
     // ---------- music ----------
@@ -2224,6 +2457,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- keys ----------
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (customView != null) return fsKey(keyCode)
         val testing = screen == Screen.TEXT && textMode == TextMode.KEYTEST
         val typing = screen == Screen.INPUT
         if (!testing && !typing && (keyCode == KEY_FAVORITE || keyCode == KEY_SIDE)) {
@@ -2282,7 +2516,7 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_CALL -> {
-                if (dial.isNotEmpty()) placeCall() else openDialer()
+                if (dial.isNotEmpty()) placeCall() else if (inCall()) returnToCall() else openDialer()
                 return true
             }
             KeyEvent.KEYCODE_MENU -> {
@@ -2341,11 +2575,22 @@ class MainActivity : AppCompatActivity() {
                 when (listMode) {
                     ListMode.APPS -> togglePin()
                     ListMode.MUSIC_SONGS, ListMode.MUSIC_PLIST, ListMode.MUSIC_LISTS -> musicStar()
+                    ListMode.NOTIFS -> {
+                        val key = rows.getOrNull(selected)?.key
+                        if (key != null && !key.startsWith("__")) {
+                            try { NotifService.instance?.cancelNotification(key) } catch (e: Exception) { }
+                            showNotifications(selected)
+                        }
+                    }
                     else -> { }
                 }
                 return true
             }
             KeyEvent.KEYCODE_POUND -> {
+                if (listMode == ListMode.NOTIFS) {
+                    try { NotifService.instance?.cancelAllNotifications() } catch (e: Exception) { }
+                    showNotifications()
+                }
                 if (listMode == ListMode.APPS) movePinUp()
                 return true
             }

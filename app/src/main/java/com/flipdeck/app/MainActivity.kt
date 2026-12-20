@@ -31,6 +31,8 @@ import android.telecom.TelecomManager
 import android.service.notification.NotificationListenerService
 import android.app.Notification
 import android.os.Bundle
+import android.content.pm.PackageInstaller
+import android.app.PendingIntent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityEvent
 import android.view.WindowManager
@@ -1437,6 +1439,8 @@ class MainActivity : AppCompatActivity() {
                 onOpen = { showKeyTester() }),
             Row("Phone check", Color.parseColor("#2196F3"), emoji = "\uD83E\uDE7A",
                 onOpen = { showInfo() }),
+            Row("Update FlipDeck (download newest)", Color.parseColor("#4CAF50"), emoji = "\u2B07\uFE0F",
+                onOpen = { updateFlipDeck() }),
             Row("FlipDeck app info (unlock restricted)", Color.parseColor("#795548"), emoji = "\u2139\uFE0F",
                 onOpen = {
                     try {
@@ -2275,6 +2279,91 @@ class MainActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_5 -> { wv.reload(); return true }
         }
         return false
+    }
+
+    // ---------- self update ----------
+
+    private val UPDATE_URL = "https://github.com/shlomorodkin-commits/FlipDeck/releases/download/latest/FlipDeck.apk"
+    private val INSTALL_ACTION = "com.flipdeck.app.INSTALL_RESULT"
+    private var installReceiverOn = false
+
+    private val installReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            val st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+            if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                @Suppress("DEPRECATION")
+                val confirm = i.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try { startActivity(confirm) } catch (e: Exception) { toast("Can't open the install screen") }
+                }
+            } else if (st == PackageInstaller.STATUS_SUCCESS) {
+                toast("Updated")
+            } else {
+                toastLong("Install failed: " + (i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: st.toString()))
+            }
+        }
+    }
+
+    // Downloads the newest build and installs it with Android's own installer. Installing this way
+    // (as an app store would) avoids the restricted-settings lock on notifications and pointer.
+    private fun updateFlipDeck() {
+        if (!packageManager.canRequestPackageInstalls()) {
+            toastLong("Allow FlipDeck to install apps, then press Update again")
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + packageName))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (e: Exception) { toast("Can't open that settings page") }
+            return
+        }
+        toastLong("Downloading the newest FlipDeck. About a minute.")
+        Thread {
+            try {
+                val f = File(cacheDir, "update.apk")
+                val conn = URL(UPDATE_URL).openConnection() as HttpURLConnection
+                conn.connectTimeout = 20000
+                conn.readTimeout = 40000
+                conn.instanceFollowRedirects = true
+                if (conn.responseCode != 200) throw Exception("HTTP " + conn.responseCode)
+                conn.inputStream.use { ins -> f.outputStream().use { out -> ins.copyTo(out) } }
+                ui.post { installApk(f) }
+            } catch (e: Exception) {
+                ui.post { toastLong("Download failed: " + (e.message ?: "no internet?")) }
+            }
+        }.start()
+    }
+
+    private fun installApk(f: File) {
+        try {
+            if (!installReceiverOn) {
+                val flt = IntentFilter(INSTALL_ACTION)
+                if (Build.VERSION.SDK_INT >= 33) registerReceiver(installReceiver, flt, Context.RECEIVER_NOT_EXPORTED)
+                else registerReceiver(installReceiver, flt)
+                installReceiverOn = true
+            }
+            val pi = packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            if (Build.VERSION.SDK_INT >= 33) params.setPackageSource(PackageInstaller.PACKAGE_SOURCE_STORE)
+            val id = pi.createSession(params)
+            val session = pi.openSession(id)
+            f.inputStream().use { ins ->
+                session.openWrite("flipdeck", 0, f.length()).use { out ->
+                    ins.copyTo(out)
+                    session.fsync(out)
+                }
+            }
+            val pending = PendingIntent.getBroadcast(
+                this, id, Intent(INSTALL_ACTION).setPackage(packageName),
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            session.commit(pending.intentSender)
+            session.close()
+            toast("Installing...")
+        } catch (e: Exception) {
+            toastLong("Install failed: " + (e.message ?: ""))
+        }
     }
 
     // ---------- swipes, calls, notifications ----------

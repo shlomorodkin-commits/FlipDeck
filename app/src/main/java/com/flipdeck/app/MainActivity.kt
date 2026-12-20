@@ -1437,6 +1437,15 @@ class MainActivity : AppCompatActivity() {
                 onOpen = { showKeyTester() }),
             Row("Phone check", Color.parseColor("#2196F3"), emoji = "\uD83E\uDE7A",
                 onOpen = { showInfo() }),
+            Row("FlipDeck app info (unlock restricted)", Color.parseColor("#795548"), emoji = "\u2139\uFE0F",
+                onOpen = {
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    } catch (e: Exception) { toast("Can't open that settings page") }
+                }),
             Row("Pointer: turn on (Accessibility)", Color.parseColor("#FF5722"), emoji = "\uD83D\uDDB1\uFE0F",
                 onOpen = {
                     try {

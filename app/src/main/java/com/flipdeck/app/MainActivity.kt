@@ -31,6 +31,13 @@ import android.telecom.TelecomManager
 import android.service.notification.NotificationListenerService
 import android.app.Notification
 import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityEvent
+import android.view.WindowManager
+import android.graphics.PixelFormat
+import android.graphics.Path
+import android.accessibilityservice.GestureDescription
+import android.accessibilityservice.AccessibilityService
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -94,6 +101,293 @@ class NotifService : NotificationListenerService() {
     }
     override fun onListenerConnected() { instance = this }
     override fun onListenerDisconnected() { if (instance === this) instance = null }
+}
+
+// Pointer: a mouse-style cursor that works in every app. Turn it on in Settings > Accessibility.
+class PointerService : AccessibilityService() {
+    companion object {
+        var instance: PointerService? = null
+    }
+
+    private val h = Handler(Looper.getMainLooper())
+    private var wm: WindowManager? = null
+    private var cursor: View? = null
+    private var on = false
+    private var px = 0f
+    private var py = 0f
+    private var sw = 0
+    private var sh = 0
+    private var rad = 0
+
+    private val mt = MultiTap()
+    private var lastSet = ""
+    private var lastTypeAt = 0L
+
+    private var pressing = false
+    private var released = false
+    private var stroke: GestureDescription.StrokeDescription? = null
+    private var gx = 0f
+    private var gy = 0f
+    private var lastEdge = 0L
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dm = resources.displayMetrics
+        sw = dm.widthPixels
+        sh = dm.heightPixels
+        rad = (9 * dm.density).toInt()
+        px = sw / 2f
+        py = sh / 2f
+        mt.caseMode = 1
+        Toast.makeText(applicationContext, "Pointer ready. Side button turns it on/off.", Toast.LENGTH_LONG).show()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { }
+
+    override fun onInterrupt() { }
+
+    override fun onDestroy() {
+        hideCursor()
+        instance = null
+        super.onDestroy()
+    }
+
+    private fun toast(t: String) {
+        Toast.makeText(applicationContext, t, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showCursor() {
+        if (cursor != null) return
+        val v = View(this)
+        v.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.argb(220, 255, 255, 255))
+            setStroke(rad / 3 + 1, Color.BLACK)
+        }
+        val lp = WindowManager.LayoutParams(
+            rad * 2, rad * 2,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = (px - rad).toInt()
+        lp.y = (py - rad).toInt()
+        try {
+            wm?.addView(v, lp)
+            cursor = v
+        } catch (e: Exception) { }
+    }
+
+    private fun hideCursor() {
+        val v = cursor ?: return
+        try { wm?.removeView(v) } catch (e: Exception) { }
+        cursor = null
+    }
+
+    private fun placeCursor() {
+        val v = cursor ?: return
+        val lp = v.layoutParams as? WindowManager.LayoutParams ?: return
+        lp.x = (px - rad).toInt()
+        lp.y = (py - rad).toInt()
+        try { wm?.updateViewLayout(v, lp) } catch (e: Exception) { }
+    }
+
+    private fun toggle() {
+        on = !on
+        if (on) {
+            showCursor()
+            placeCursor()
+            toast("Pointer ON")
+        } else {
+            hideCursor()
+            pressing = false
+            released = false
+            stroke = null
+            toast("Pointer OFF")
+        }
+    }
+
+    private fun move(dx: Float, dy: Float, rep: Int) {
+        val step = (rad * 1.2f) + minOf(rep, 12) * rad * 0.5f
+        px = (px + dx * step).coerceIn(0f, sw - 1f)
+        py = (py + dy * step).coerceIn(0f, sh - 1f)
+        placeCursor()
+        // Pushing against the top or bottom edge scrolls the page.
+        val edge = rad * 2f
+        val now = System.currentTimeMillis()
+        if (dy != 0f && now - lastEdge > 450) {
+            if (dy < 0 && py <= edge) {
+                lastEdge = now
+                swipe(sw / 2f, sh * 0.35f, sw / 2f, sh * 0.70f)
+            } else if (dy > 0 && py >= sh - edge) {
+                lastEdge = now
+                swipe(sw / 2f, sh * 0.70f, sw / 2f, sh * 0.35f)
+            }
+        }
+    }
+
+    private fun swipe(x0: Float, y0: Float, x1: Float, y1: Float) {
+        val p = Path()
+        p.moveTo(x0, y0)
+        p.lineTo(x1, y1)
+        try {
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, 280)).build()
+            dispatchGesture(g, null, null)
+        } catch (e: Exception) { }
+    }
+
+    // OK key: a quick press is a tap, holding it is press-and-hold (voice notes), and moving
+    // the cursor while holding drags.
+    private fun pressStart() {
+        if (pressing) return
+        pressing = true
+        released = false
+        gx = px
+        gy = py
+        val p = Path()
+        p.moveTo(gx, gy)
+        val s = GestureDescription.StrokeDescription(p, 0, 120, true)
+        stroke = s
+        sendStroke(s)
+    }
+
+    private fun sendStroke(s: GestureDescription.StrokeDescription) {
+        try {
+            val g = GestureDescription.Builder().addStroke(s).build()
+            val ok = dispatchGesture(g, object : GestureResultCallback() {
+                override fun onCompleted(gd: GestureDescription?) {
+                    h.post { nextPiece() }
+                }
+
+                override fun onCancelled(gd: GestureDescription?) {
+                    h.post {
+                        pressing = false
+                        stroke = null
+                    }
+                }
+            }, null)
+            if (!ok) {
+                pressing = false
+                stroke = null
+            }
+        } catch (e: Exception) {
+            pressing = false
+            stroke = null
+        }
+    }
+
+    private fun nextPiece() {
+        val s = stroke ?: return
+        val p = Path()
+        p.moveTo(gx, gy)
+        if (px != gx || py != gy) p.lineTo(px, py)
+        gx = px
+        gy = py
+        if (released) {
+            val fin = s.continueStroke(p, 0, 50, false)
+            stroke = null
+            pressing = false
+            try {
+                dispatchGesture(GestureDescription.Builder().addStroke(fin).build(), null, null)
+            } catch (e: Exception) { }
+        } else {
+            val c = s.continueStroke(p, 0, 120, true)
+            stroke = c
+            sendStroke(c)
+        }
+    }
+
+    private fun focusedBox(): AccessibilityNodeInfo? {
+        return try {
+            val n = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (n != null && n.isEditable) n else null
+        } catch (e: Exception) { null }
+    }
+
+    private fun setBoxText(n: AccessibilityNodeInfo, t: String) {
+        val a = Bundle()
+        a.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t)
+        n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, a)
+        val s = Bundle()
+        s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, t.length)
+        s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, t.length)
+        n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, s)
+        lastSet = t
+    }
+
+    // Typing into the selected box: number keys work like an old phone. * deletes, # = symbols,
+    // Call = switch abc / ABC / Abc. This writes the text straight into the box, so it also works
+    // in boxes that refuse letters from the normal keyboard.
+    private fun typeKey(k: Int, box: AccessibilityNodeInfo): Boolean {
+        var cur = box.text?.toString() ?: ""
+        if (box.isShowingHintText) cur = ""
+        val now = System.currentTimeMillis()
+        if (cur != mt.text() && cur != lastSet && now - lastTypeAt > 3000) mt.setText(cur)
+        lastTypeAt = now
+        when (k) {
+            KeyEvent.KEYCODE_STAR -> mt.backspace()
+            KeyEvent.KEYCODE_CALL -> {
+                mt.star()
+                toast(mt.caseLabel())
+                return true
+            }
+            else -> if (!mt.key(k)) return false
+        }
+        setBoxText(box, mt.text())
+        return true
+    }
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        val k = event.keyCode
+        val down = event.action == KeyEvent.ACTION_DOWN
+        if (k == 317) {
+            if (down && event.repeatCount == 0) toggle()
+            return true
+        }
+        if (!on) return false
+        when (k) {
+            KeyEvent.KEYCODE_DPAD_UP -> { if (down) move(0f, -1f, event.repeatCount); return true }
+            KeyEvent.KEYCODE_DPAD_DOWN -> { if (down) move(0f, 1f, event.repeatCount); return true }
+            KeyEvent.KEYCODE_DPAD_LEFT -> { if (down) move(-1f, 0f, event.repeatCount); return true }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> { if (down) move(1f, 0f, event.repeatCount); return true }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                if (down) {
+                    if (event.repeatCount == 0) pressStart()
+                } else {
+                    released = true
+                }
+                return true
+            }
+        }
+        val isTypingKey = (k >= KeyEvent.KEYCODE_0 && k <= KeyEvent.KEYCODE_9) ||
+                k == KeyEvent.KEYCODE_STAR || k == KeyEvent.KEYCODE_POUND || k == KeyEvent.KEYCODE_CALL
+        if (isTypingKey) {
+            val box = focusedBox()
+            if (box != null) {
+                if (down) typeKey(k, box)
+                return true
+            }
+            // No box selected: number keys scroll. 2 up, 8 down, 4 left, 6 right.
+            if (k == KeyEvent.KEYCODE_2 || k == KeyEvent.KEYCODE_8 || k == KeyEvent.KEYCODE_4 || k == KeyEvent.KEYCODE_6) {
+                if (down) {
+                    when (k) {
+                        KeyEvent.KEYCODE_2 -> swipe(sw / 2f, sh * 0.35f, sw / 2f, sh * 0.75f)
+                        KeyEvent.KEYCODE_8 -> swipe(sw / 2f, sh * 0.75f, sw / 2f, sh * 0.35f)
+                        KeyEvent.KEYCODE_4 -> swipe(sw * 0.25f, sh / 2f, sw * 0.75f, sh / 2f)
+                        else -> swipe(sw * 0.75f, sh / 2f, sw * 0.25f, sh / 2f)
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
 }
 
 class Song(val id: Long, val title: String, val artist: String, val uri: Uri)
@@ -1143,6 +1437,12 @@ class MainActivity : AppCompatActivity() {
                 onOpen = { showKeyTester() }),
             Row("Phone check", Color.parseColor("#2196F3"), emoji = "\uD83E\uDE7A",
                 onOpen = { showInfo() }),
+            Row("Pointer: turn on (Accessibility)", Color.parseColor("#FF5722"), emoji = "\uD83D\uDDB1\uFE0F",
+                onOpen = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (e: Exception) { toast("Can't open that settings page") }
+                }),
             Row("Original home screen", Color.parseColor("#607D8B"), emoji = "\uD83C\uDFE0",
                 onOpen = { openOriginalHome() }),
             Row("Uninstall FlipDeck", Color.parseColor("#F44336"), emoji = "\uD83D\uDDD1\uFE0F",

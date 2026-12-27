@@ -44,7 +44,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.content.ContentProviderOperation
+import android.content.ContentValues
+import android.database.Cursor
+import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.telephony.SignalStrength
 import android.telephony.TelephonyCallback
@@ -79,7 +84,10 @@ import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -400,7 +408,7 @@ class ActionOpt(val id: String, val label: String)
 
 enum class Screen { HOME, LIST, TEXT, PHOTO, INPUT, WEB }
 enum class ListMode { NOTIFS, APPS, SETTINGS, QUICK, BROWSER, MUSIC_HOME, MUSIC_SONGS, MUSIC_LISTS, MUSIC_PLIST, MUSIC_PICK }
-enum class TextMode { KEYTEST, INFO, PLAYER }
+enum class TextMode { KEYTEST, INFO, PLAYER, CONTACTS }
 enum class InputMode { CHAT, KEY, URL, WEB, NAME }
 
 // Types text with the number keys, like old phones: press 2 once = a, twice = b, three times = c.
@@ -513,6 +521,8 @@ class MainActivity : AppCompatActivity() {
     private val REQ_PHONE = 11
     private val REQ_CALL = 12
     private val REQ_PHOTOS = 13
+    private val REQ_CONTACTS_EXPORT = 15
+    private val REQ_CONTACTS_IMPORT = 16
 
     // Real key codes on the IRIS Easy Flip 2 (found with the key tester)
     private val KEY_FAVORITE = 318
@@ -716,6 +726,13 @@ class MainActivity : AppCompatActivity() {
         }
         if (requestCode == REQ_PHOTOS) {
             if (granted) loadPhotos() else toast("Photo permission needed")
+        }
+        if (requestCode == REQ_CONTACTS_EXPORT) {
+            if (granted) exportContacts() else toast("Contacts permission needed to export")
+        }
+        if (requestCode == REQ_CONTACTS_IMPORT) {
+            val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (allGranted) importContacts() else toast("Contacts permission needed to import")
         }
         if (requestCode == REQ_AUDIO) {
             if (granted) {
@@ -1001,6 +1018,248 @@ class MainActivity : AppCompatActivity() {
         textMode = TextMode.INFO
         infoText.text = buildInfo()
         setScreen(Screen.TEXT)
+    }
+
+    private fun showContactsResult(msg: String) {
+        textMode = TextMode.CONTACTS
+        infoText.text = msg
+        setScreen(Screen.TEXT)
+    }
+
+    private val CONTACTS_FILE_NAME = "flipdeck_contacts.vcf"
+
+    private fun escapeVcard(s: String): String =
+        s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+    private fun unescapeVcard(s: String): String {
+        val sb = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                when (s[i + 1]) {
+                    'n', 'N' -> { sb.append('\n'); i += 2 }
+                    ';' -> { sb.append(';'); i += 2 }
+                    ',' -> { sb.append(','); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    else -> { sb.append(c); i++ }
+                }
+            } else { sb.append(c); i++ }
+        }
+        return sb.toString()
+    }
+
+    // ---------- contacts export ----------
+
+    private fun startContactsExport() {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_CONTACTS_EXPORT)
+        } else {
+            exportContacts()
+        }
+    }
+
+    private fun exportContacts() {
+        try {
+            val sb = StringBuilder()
+            var count = 0
+            val cur: Cursor? = contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME),
+                null, null, null
+            )
+            cur?.use { c ->
+                val idIdx = c.getColumnIndex(ContactsContract.Contacts._ID)
+                val nameIdx = c.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME)
+                while (c.moveToNext()) {
+                    val id = c.getString(idIdx) ?: continue
+                    val name = c.getString(nameIdx) ?: "No name"
+                    val phones = mutableListOf<String>()
+                    val pc: Cursor? = contentResolver.query(
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                        arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                        ContactsContract.CommonDataKinds.Phone.CONTACT_ID + " = ?",
+                        arrayOf(id), null
+                    )
+                    pc?.use { p ->
+                        val numIdx = p.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                        while (p.moveToNext()) {
+                            val num = p.getString(numIdx)
+                            if (!num.isNullOrBlank()) phones.add(num)
+                        }
+                    }
+                    if (phones.isEmpty()) continue
+                    sb.append("BEGIN:VCARD\n")
+                    sb.append("VERSION:3.0\n")
+                    sb.append("FN:").append(escapeVcard(name)).append("\n")
+                    for (num in phones) {
+                        sb.append("TEL;TYPE=CELL:").append(escapeVcard(num)).append("\n")
+                    }
+                    sb.append("END:VCARD\n")
+                    count++
+                }
+            }
+            if (count == 0) {
+                showContactsResult("No contacts with phone numbers found to export.")
+                return
+            }
+            // Remove any old export first so re-running doesn't leave two files.
+            contentResolver.delete(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                MediaStore.Downloads.DISPLAY_NAME + " = ?",
+                arrayOf(CONTACTS_FILE_NAME)
+            )
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, CONTACTS_FILE_NAME)
+                put(MediaStore.Downloads.MIME_TYPE, "text/x-vcard")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri == null) {
+                showContactsResult("Couldn't create the export file. Try again.")
+                return
+            }
+            contentResolver.openOutputStream(uri)?.use { out ->
+                OutputStreamWriter(out).use { it.write(sb.toString()) }
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+            showContactsResult(
+                "Exported $count contacts to:\n\nDownload / $CONTACTS_FILE_NAME\n\n" +
+                    "Now plug this phone into your computer, copy that file off, then copy it onto the new phone's Download folder, then use \"Import contacts from file\" there."
+            )
+        } catch (e: Exception) {
+            showContactsResult("Export failed: ${e.message}")
+        }
+    }
+
+    // ---------- contacts import ----------
+
+    private fun startContactsImport() {
+        val need = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.READ_CONTACTS)
+        if (checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.WRITE_CONTACTS)
+        if (need.isNotEmpty()) {
+            requestPermissions(need.toTypedArray(), REQ_CONTACTS_IMPORT)
+        } else {
+            importContacts()
+        }
+    }
+
+    private fun findContactsFileUri(): Uri? {
+        val cur: Cursor? = contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Downloads._ID),
+            MediaStore.Downloads.DISPLAY_NAME + " = ?",
+            arrayOf(CONTACTS_FILE_NAME), null
+        )
+        cur?.use { c ->
+            if (c.moveToFirst()) {
+                val id = c.getLong(c.getColumnIndex(MediaStore.Downloads._ID))
+                return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+            }
+        }
+        return null
+    }
+
+    private fun contactExists(name: String): Boolean {
+        val cur: Cursor? = contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts._ID),
+            ContactsContract.Contacts.DISPLAY_NAME + " = ?",
+            arrayOf(name), null
+        )
+        cur?.use { return it.moveToFirst() }
+        return false
+    }
+
+    private fun importContacts() {
+        try {
+            val uri = findContactsFileUri()
+            if (uri == null) {
+                showContactsResult(
+                    "Couldn't find \"$CONTACTS_FILE_NAME\" in this phone's Download folder.\n\n" +
+                        "Copy the file there over USB first, then try Import again."
+                )
+                return
+            }
+            val reader = BufferedReader(InputStreamReader(contentResolver.openInputStream(uri)))
+            var name: String? = null
+            var phones = mutableListOf<String>()
+            var imported = 0
+            var skipped = 0
+            reader.use { r ->
+                var line = r.readLine()
+                while (line != null) {
+                    val l = line.trim()
+                    when {
+                        l.equals("BEGIN:VCARD", true) -> { name = null; phones = mutableListOf() }
+                        l.startsWith("FN:", true) -> name = unescapeVcard(l.substring(3))
+                        l.startsWith("TEL", true) -> {
+                            val idx = l.indexOf(':')
+                            if (idx >= 0) phones.add(unescapeVcard(l.substring(idx + 1)))
+                        }
+                        l.equals("END:VCARD", true) -> {
+                            val n = name
+                            if (!n.isNullOrBlank() && phones.isNotEmpty()) {
+                                if (contactExists(n)) {
+                                    skipped++
+                                } else {
+                                    val ops = ArrayList<ContentProviderOperation>()
+                                    ops.add(
+                                        ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                                            .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                                            .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                                            .build()
+                                    )
+                                    ops.add(
+                                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                                            .withValue(
+                                                ContactsContract.Data.MIMETYPE,
+                                                ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE
+                                            )
+                                            .withValue(
+                                                ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, n
+                                            )
+                                            .build()
+                                    )
+                                    for (num in phones) {
+                                        ops.add(
+                                            ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                                                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                                                .withValue(
+                                                    ContactsContract.Data.MIMETYPE,
+                                                    ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE
+                                                )
+                                                .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, num)
+                                                .withValue(
+                                                    ContactsContract.CommonDataKinds.Phone.TYPE,
+                                                    ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                                                )
+                                                .build()
+                                        )
+                                    }
+                                    contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                                    imported++
+                                }
+                            }
+                            name = null
+                            phones = mutableListOf()
+                        }
+                    }
+                    line = r.readLine()
+                }
+            }
+            showContactsResult(
+                "Done.\n\nImported: $imported\nAlready on phone (skipped): $skipped"
+            )
+        } catch (e: Exception) {
+            showContactsResult("Import failed: ${e.message}")
+        }
     }
 
     // ---------- home page pieces ----------
@@ -1439,6 +1698,10 @@ class MainActivity : AppCompatActivity() {
                 onOpen = { showKeyTester() }),
             Row("Phone check", Color.parseColor("#2196F3"), emoji = "\uD83E\uDE7A",
                 onOpen = { showInfo() }),
+            Row("Export contacts to file", Color.parseColor("#3F51B5"), emoji = "\uD83D\uDCE4",
+                onOpen = { startContactsExport() }),
+            Row("Import contacts from file", Color.parseColor("#5C6BC0"), emoji = "\uD83D\uDCE5",
+                onOpen = { startContactsImport() }),
             Row("Update FlipDeck (download newest)", Color.parseColor("#4CAF50"), emoji = "\u2B07\uFE0F",
                 onOpen = { updateFlipDeck() }),
             Row("FlipDeck app info (unlock restricted)", Color.parseColor("#795548"), emoji = "\u2139\uFE0F",

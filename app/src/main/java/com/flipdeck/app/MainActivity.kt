@@ -86,6 +86,8 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.BufferedReader
 import java.io.File
+import android.os.Environment
+import android.media.MediaScannerConnection
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -732,7 +734,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (requestCode == REQ_CONTACTS_IMPORT) {
             val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-            if (allGranted) importContacts() else toast("Contacts permission needed to import")
+            if (allGranted) rescanThenImport() else toast("Contacts permission needed to import")
         }
         if (requestCode == REQ_AUDIO) {
             if (granted) {
@@ -1099,6 +1101,30 @@ class MainActivity : AppCompatActivity() {
                     count++
                 }
             }
+            // Some phones keep SIM-card contacts separate from the main contacts list,
+            // so they don't show up in the query above. Pull those in too.
+            try {
+                val simCur: Cursor? = contentResolver.query(
+                    Uri.parse("content://icc/adn"), null, null, null, null
+                )
+                simCur?.use { c ->
+                    val nameIdx = c.getColumnIndex("name")
+                    val numberIdx = c.getColumnIndex("number")
+                    while (c.moveToNext()) {
+                        val simName = if (nameIdx >= 0) c.getString(nameIdx) else null
+                        val simNumber = if (numberIdx >= 0) c.getString(numberIdx) else null
+                        if (simName.isNullOrBlank() || simNumber.isNullOrBlank()) continue
+                        sb.append("BEGIN:VCARD\n")
+                        sb.append("VERSION:3.0\n")
+                        sb.append("FN:").append(escapeVcard(simName)).append("\n")
+                        sb.append("TEL;TYPE=CELL:").append(escapeVcard(simNumber)).append("\n")
+                        sb.append("END:VCARD\n")
+                        count++
+                    }
+                }
+            } catch (e: Exception) {
+                // SIM contacts not reachable on this device; skip quietly.
+            }
             if (count == 0) {
                 showContactsResult("No contacts with phone numbers found to export.")
                 return
@@ -1145,6 +1171,31 @@ class MainActivity : AppCompatActivity() {
         if (need.isNotEmpty()) {
             requestPermissions(need.toTypedArray(), REQ_CONTACTS_IMPORT)
         } else {
+            rescanThenImport()
+        }
+    }
+
+    // A file copied onto the phone over USB doesn't always get picked up by the phone's
+    // file index right away. Force a rescan of the Download folder first so the file shows
+    // up, then run the import.
+    private fun rescanThenImport() {
+        val path = try {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                CONTACTS_FILE_NAME
+            ).absolutePath
+        } catch (e: Exception) {
+            null
+        }
+        if (path == null) {
+            importContacts()
+            return
+        }
+        try {
+            MediaScannerConnection.scanFile(this, arrayOf(path), null) { _, _ ->
+                runOnUiThread { importContacts() }
+            }
+        } catch (e: Exception) {
             importContacts()
         }
     }
@@ -1162,7 +1213,17 @@ class MainActivity : AppCompatActivity() {
                 return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
             }
         }
-        return null
+        // Fall back to reading the file straight off disk, in case the index still
+        // doesn't have it even after a rescan.
+        return try {
+            val f = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                CONTACTS_FILE_NAME
+            )
+            if (f.exists()) Uri.fromFile(f) else null
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun contactExists(name: String): Boolean {

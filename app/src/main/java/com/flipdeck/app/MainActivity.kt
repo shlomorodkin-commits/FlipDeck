@@ -3275,6 +3275,7 @@ class MainActivity : AppCompatActivity() {
             "?"
         }
         return "PHONE CHECK\n\n" +
+                "FlipDeck version: " + BuildConfig.VERSION_NAME + "\n" +
                 "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n" +
                 "Model: " + Build.MODEL + "\n" +
                 "Web engine: " + web + "\n" +

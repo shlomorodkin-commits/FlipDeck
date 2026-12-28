@@ -3,6 +3,25 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Pulls a real, always-increasing build number (and the commit it came from) straight
+// from git, so the version shown on the phone always tells you which build is actually
+// installed instead of a number that never changes.
+fun runGit(vararg args: String): String {
+    return try {
+        val process = ProcessBuilder(listOf("git") + args)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText().trim()
+        process.waitFor()
+        output
+    } catch (e: Exception) {
+        ""
+    }
+}
+
+val gitCommitCount = runGit("rev-list", "--count", "HEAD").toIntOrNull() ?: 2
+val gitShortSha = runGit("rev-parse", "--short", "HEAD").ifBlank { "dev" }
+
 android {
     namespace = "com.flipdeck.app"
     compileSdk = 34
@@ -11,8 +30,11 @@ android {
         applicationId = "com.flipdeck.home"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = gitCommitCount
+        versionName = "v$gitCommitCount-$gitShortSha"
+    }
+    buildFeatures {
+        buildConfig = true
     }
     signingConfigs {
         getByName("debug") {

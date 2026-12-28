@@ -525,6 +525,7 @@ class MainActivity : AppCompatActivity() {
     private val REQ_PHOTOS = 13
     private val REQ_CONTACTS_EXPORT = 15
     private val REQ_CONTACTS_IMPORT = 16
+    private val REQ_CONTACTS_DEDUPE = 17
 
     // Real key codes on the IRIS Easy Flip 2 (found with the key tester)
     private val KEY_FAVORITE = 318
@@ -735,6 +736,10 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == REQ_CONTACTS_IMPORT) {
             val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             if (allGranted) rescanThenImport() else toast("Contacts permission needed to import")
+        }
+        if (requestCode == REQ_CONTACTS_DEDUPE) {
+            val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (allGranted) dedupeContacts() else toast("Contacts permission needed")
         }
         if (requestCode == REQ_AUDIO) {
             if (granted) {
@@ -1323,6 +1328,91 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- contacts dedupe ----------
+
+    private fun startDedupeContacts() {
+        val need = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.READ_CONTACTS)
+        if (checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.WRITE_CONTACTS)
+        if (need.isNotEmpty()) {
+            requestPermissions(need.toTypedArray(), REQ_CONTACTS_DEDUPE)
+        } else {
+            dedupeContacts()
+        }
+    }
+
+    // Finds contacts that share the exact same name AND the exact same phone number(s)
+    // and deletes all but one copy of each. Only exact matches on both name and number
+    // are touched, so two different people who happen to share a name are left alone.
+    private fun dedupeContacts() {
+        try {
+            data class Entry(val id: Long, val key: String)
+            val entries = mutableListOf<Entry>()
+            val cur: Cursor? = contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME),
+                null, null, null
+            )
+            cur?.use { c ->
+                val idIdx = c.getColumnIndex(ContactsContract.Contacts._ID)
+                val nameIdx = c.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idIdx)
+                    val name = (c.getString(nameIdx) ?: "").trim().lowercase()
+                    val numbers = mutableListOf<String>()
+                    val pc: Cursor? = contentResolver.query(
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                        arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                        ContactsContract.CommonDataKinds.Phone.CONTACT_ID + " = ?",
+                        arrayOf(id.toString()), null
+                    )
+                    pc?.use { p ->
+                        val numIdx = p.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                        while (p.moveToNext()) {
+                            val num = p.getString(numIdx)
+                            if (!num.isNullOrBlank()) numbers.add(num.filter { ch -> ch.isDigit() })
+                        }
+                    }
+                    val key = name + "|" + numbers.sorted().joinToString(",")
+                    entries.add(Entry(id, key))
+                }
+            }
+            val seenKeys = mutableSetOf<String>()
+            var removedContacts = 0
+            for (e in entries) {
+                if (e.key == "|") continue // no name and no number - leave alone, nothing to match on
+                if (!seenKeys.add(e.key)) {
+                    val rawIds = mutableListOf<Long>()
+                    val rcCur: Cursor? = contentResolver.query(
+                        ContactsContract.RawContacts.CONTENT_URI,
+                        arrayOf(ContactsContract.RawContacts._ID),
+                        ContactsContract.RawContacts.CONTACT_ID + " = ?",
+                        arrayOf(e.id.toString()), null
+                    )
+                    rcCur?.use { r ->
+                        val ridIdx = r.getColumnIndex(ContactsContract.RawContacts._ID)
+                        while (r.moveToNext()) rawIds.add(r.getLong(ridIdx))
+                    }
+                    for (rid in rawIds) {
+                        contentResolver.delete(
+                            ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, rid),
+                            null, null
+                        )
+                    }
+                    removedContacts++
+                }
+            }
+            showContactsResult(
+                "Removed $removedContacts duplicate contact(s).\n\n" +
+                    "Kept ${seenKeys.size} unique contact(s) (plus any with no name/number, left untouched)."
+            )
+        } catch (e: Exception) {
+            showContactsResult("Dedupe failed: ${e.message}")
+        }
+    }
+
     // ---------- home page pieces ----------
 
     private fun updateTiles() {
@@ -1763,6 +1853,8 @@ class MainActivity : AppCompatActivity() {
                 onOpen = { startContactsExport() }),
             Row("Import contacts from file", Color.parseColor("#5C6BC0"), emoji = "\uD83D\uDCE5",
                 onOpen = { startContactsImport() }),
+            Row("Remove duplicate contacts", Color.parseColor("#7E57C2"), emoji = "\uD83E\uDDF9",
+                onOpen = { startDedupeContacts() }),
             Row("Update FlipDeck (download newest)", Color.parseColor("#4CAF50"), emoji = "\u2B07\uFE0F",
                 onOpen = { updateFlipDeck() }),
             Row("FlipDeck app info (unlock restricted)", Color.parseColor("#795548"), emoji = "\u2139\uFE0F",

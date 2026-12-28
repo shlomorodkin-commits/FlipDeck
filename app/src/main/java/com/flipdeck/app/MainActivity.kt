@@ -1168,6 +1168,25 @@ class MainActivity : AppCompatActivity() {
     // ---------- contacts import ----------
 
     private fun startContactsImport() {
+        // Android 14 locks down direct file access unless the app has "All files access".
+        // Without it, a file dropped onto the phone by USB (from outside the app) may
+        // never become visible to the app, no matter how we search for it. Send the
+        // person to the one-time toggle for that first.
+        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+            toastLong("One-time setup: turn on \"Allow access to manage all files\" for FlipDeck, then come back and press Import again.")
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                intent.data = Uri.parse("package:$packageName")
+                startActivity(intent)
+            } catch (e: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                } catch (e2: Exception) {
+                    toast("Couldn't open that settings screen: ${e2.message}")
+                }
+            }
+            return
+        }
         val need = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
             need.add(Manifest.permission.READ_CONTACTS)

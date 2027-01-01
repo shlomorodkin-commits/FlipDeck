@@ -69,6 +69,8 @@ import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebResourceRequest
+import android.webkit.GeolocationPermissions
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -526,6 +528,7 @@ class MainActivity : AppCompatActivity() {
     private val REQ_CONTACTS_EXPORT = 15
     private val REQ_CONTACTS_IMPORT = 16
     private val REQ_CONTACTS_DEDUPE = 17
+    private val REQ_LOCATION = 18
 
     // Real key codes on the IRIS Easy Flip 2 (found with the key tester)
     private val KEY_FAVORITE = 318
@@ -726,6 +729,12 @@ class MainActivity : AppCompatActivity() {
             val n = pendingCall
             pendingCall = null
             if (n != null) startCall(n, granted)
+        }
+        if (requestCode == REQ_LOCATION) {
+            val ok = hasLocation()
+            geoCallback?.invoke(geoOrigin, ok, false)
+            geoCallback = null
+            if (!ok) toast("No location - you can still search a place")
         }
         if (requestCode == REQ_PHOTOS) {
             if (granted) loadPhotos() else toast("Photo permission needed")
@@ -1787,6 +1796,13 @@ class MainActivity : AppCompatActivity() {
                 onOpen = { showBrowser() }
             ),
             Row(
+                title = "Maps",
+                color = Color.parseColor("#34A853"),
+                emoji = "\uD83D\uDDFA\uFE0F",
+                key = "__maps",
+                onOpen = { openMaps() }
+            ),
+            Row(
                 title = "Music",
                 color = Color.parseColor("#FF5722"),
                 emoji = "🎧",
@@ -2397,6 +2413,8 @@ class MainActivity : AppCompatActivity() {
         val list = mutableListOf(
             Row("Google", Color.parseColor("#4285F4"), emoji = "\uD83D\uDD0E",
                 onOpen = { openUrl("https://www.google.com") }),
+            Row("Maps", Color.parseColor("#34A853"), emoji = "\uD83D\uDDFA\uFE0F",
+                onOpen = { openMaps() }),
             Row("YouTube", Color.parseColor("#E53935"), emoji = "\u25B6\uFE0F",
                 onOpen = { openUrl("https://m.youtube.com") }),
             Row("TikTok", Color.parseColor("#212121"), emoji = "\uD83C\uDFB5",
@@ -2442,6 +2460,27 @@ class MainActivity : AppCompatActivity() {
 
         override fun onHideCustomView() {
             exitFullscreen()
+        }
+
+        // Only Google pages get asked for location. Everyone else gets a no.
+        override fun onGeolocationPermissionsShowPrompt(
+            origin: String, callback: GeolocationPermissions.Callback
+        ) {
+            val host = Uri.parse(origin).host ?: ""
+            if (host != "google.com" && !host.endsWith(".google.com")) {
+                callback.invoke(origin, false, false)
+                return
+            }
+            if (hasLocation()) {
+                callback.invoke(origin, true, false)
+                return
+            }
+            geoOrigin = origin
+            geoCallback = callback
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                REQ_LOCATION
+            )
         }
     }
 
@@ -2525,7 +2564,18 @@ class MainActivity : AppCompatActivity() {
         wv.settings.domStorageEnabled = true
         wv.settings.mediaPlaybackRequiresUserGesture = false
         wv.settings.userAgentString = wv.settings.userAgentString.replace("; wv", "")
-        wv.webViewClient = WebViewClient()
+        wv.webViewClient = object : WebViewClient() {
+            // Maps likes to jump into other apps (intent:, geo:, market:). We don't have
+            // them, so stay on the page. Phone numbers open the dialer.
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val scheme = request.url.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") return false
+                if (scheme == "tel") {
+                    try { startActivity(Intent(Intent.ACTION_DIAL, request.url)) } catch (e: Exception) { }
+                }
+                return true
+            }
+        }
         wv.webChromeClient = FsClient()
         // Keys go to FlipDeck, which moves the cursor. The page itself gets taps from the cursor.
         wv.isFocusable = false
@@ -2566,6 +2616,10 @@ class MainActivity : AppCompatActivity() {
     private fun moveCursor(dx: Float, dy: Float) {
         val wv = webView ?: return
         if (scrollMode) {
+            if (mapSite()) {
+                panWeb(dx, dy)
+                return
+            }
             if (feedSite() && dy != 0f) {
                 swipeWeb(dy > 0)
                 return
@@ -2707,8 +2761,8 @@ class MainActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_9 -> { focusBox(1); return true }
             KeyEvent.KEYCODE_3 -> { focusBox(-1); return true }
             KeyEvent.KEYCODE_1 -> { showBrowser(); return true }
-            KeyEvent.KEYCODE_2 -> { if (feedSite()) swipeWeb(false) else wv.pageUp(false); return true }
-            KeyEvent.KEYCODE_8 -> { if (feedSite()) swipeWeb(true) else wv.pageDown(false); return true }
+            KeyEvent.KEYCODE_2 -> { if (mapSite()) pinchWeb(true) else if (feedSite()) swipeWeb(false) else wv.pageUp(false); return true }
+            KeyEvent.KEYCODE_8 -> { if (mapSite()) pinchWeb(false) else if (feedSite()) swipeWeb(true) else wv.pageDown(false); return true }
             KeyEvent.KEYCODE_4 -> { if (wv.canGoBack()) wv.goBack(); return true }
             KeyEvent.KEYCODE_6 -> { if (wv.canGoForward()) wv.goForward(); return true }
             KeyEvent.KEYCODE_5 -> { wv.reload(); return true }
@@ -2808,6 +2862,92 @@ class MainActivity : AppCompatActivity() {
     private fun feedSite(): Boolean {
         val u = webView?.url ?: return false
         return u.contains("/shorts") || u.contains("instagram.com") || u.contains("tiktok.com")
+    }
+
+    private var geoOrigin: String? = null
+    private var geoCallback: GeolocationPermissions.Callback? = null
+
+    private fun hasLocation(): Boolean =
+        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun openMaps() {
+        openUrl("https://www.google.com/maps")
+        scrollMode = false
+        toastLong("OK = click   * = move map with arrows   2 = zoom in   8 = zoom out   0 = address")
+    }
+
+    private fun mapSite(): Boolean = webView?.url?.contains("google.com/maps") == true
+
+    // Drags the map with a fake finger. dx/dy are the arrow direction.
+    private fun panWeb(dx: Float, dy: Float) {
+        val wv = webView ?: return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSwipe < 250) return
+        lastSwipe = now
+        val x0 = wv.width / 2f
+        val y0 = wv.height / 2f
+        val far = dp(90).toFloat()
+        val x1 = x0 - Math.signum(dx) * far
+        val y1 = y0 - Math.signum(dy) * far
+        val steps = 8
+        fun send(action: Int, x: Float, y: Float) {
+            val ev = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, x, y, 0)
+            ev.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            wv.dispatchTouchEvent(ev)
+            ev.recycle()
+        }
+        send(MotionEvent.ACTION_DOWN, x0, y0)
+        for (i in 1..steps) {
+            ui.postDelayed({
+                send(MotionEvent.ACTION_MOVE, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
+            }, 20L * i)
+        }
+        // Hold still a moment before lifting so the map doesn't fling away.
+        ui.postDelayed({ send(MotionEvent.ACTION_MOVE, x1, y1) }, 200L)
+        ui.postDelayed({ send(MotionEvent.ACTION_UP, x1, y1) }, 230L)
+    }
+
+    // Two fake fingers moving apart (zoom in) or together (zoom out).
+    private fun pinchWeb(zoomIn: Boolean) {
+        val wv = webView ?: return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSwipe < 450) return
+        lastSwipe = now
+        val midX = wv.width / 2f
+        val midY = wv.height / 2f
+        val from = wv.width * (if (zoomIn) 0.12f else 0.32f)
+        val to = wv.width * (if (zoomIn) 0.32f else 0.12f)
+        val props = Array(2) { n ->
+            MotionEvent.PointerProperties().apply { id = n; toolType = MotionEvent.TOOL_TYPE_FINGER }
+        }
+        fun send(action: Int, count: Int, gap: Float) {
+            val coords = Array(2) { n ->
+                MotionEvent.PointerCoords().apply {
+                    x = if (n == 0) midX - gap else midX + gap
+                    y = midY
+                    pressure = 1f
+                    size = 1f
+                }
+            }
+            val ev = MotionEvent.obtain(
+                now, SystemClock.uptimeMillis(), action, count, props, coords,
+                0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0
+            )
+            wv.dispatchTouchEvent(ev)
+            ev.recycle()
+        }
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, 1, from)
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 2, from)
+        val steps = 8
+        for (i in 1..steps) {
+            ui.postDelayed({ send(MotionEvent.ACTION_MOVE, 2, from + (to - from) * i / steps) }, 25L * i)
+        }
+        ui.postDelayed({
+            send(MotionEvent.ACTION_POINTER_UP or second, 2, to)
+            send(MotionEvent.ACTION_UP, 1, to)
+        }, 240L)
     }
 
     // Fakes a finger swipe on the page. up = true goes to the NEXT video / scrolls down.
